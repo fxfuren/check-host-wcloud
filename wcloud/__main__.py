@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import signal
+import sys
 import time
 
 from aiogram import Bot
@@ -12,6 +13,32 @@ from .catalog import CatalogClient
 from .monitor import run_source
 from .storage import Store
 from .telegram import create_dispatcher, deliver
+
+
+def configure_logging():
+    class SafeFormatter(logging.Formatter):
+        converter = time.gmtime
+
+        def format(self, record):
+            safe = logging.makeLogRecord(record.__dict__.copy())
+            if not safe.name.startswith('wcloud.'):
+                safe.msg = 'Library warning/error; details suppressed for credential safety'
+                safe.args = ()
+            safe.exc_info = None
+            safe.exc_text = None
+            safe.stack_info = None
+            text = super().format(safe)
+            token = os.environ.get('TELEGRAM_TOKEN')
+            return text.replace(token, '[REDACTED]') if token else text
+
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(SafeFormatter('%(asctime)s UTC %(levelname)s %(name)s: %(message)s'))
+    logging.disable(logging.NOTSET)
+    logging.basicConfig(level=logging.WARNING, handlers=[handler], force=True)
+    logging.getLogger('wcloud').setLevel(logging.INFO)
+
+
+LOG = logging.getLogger('wcloud.runtime')
 
 
 async def run():
@@ -40,6 +67,8 @@ async def run():
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, stop.set)
         dispatcher = create_dispatcher(store, owner, interval)
+        LOG.info('Bot starting: interval=%ss subscriptions=%s queued=%s chat_bound=%s',
+                 interval, len(store.subscriptions()), store.queue_count(), store.chat_id() is not None)
 
         async def heartbeat():
             while not stop.is_set():
@@ -67,6 +96,7 @@ async def run():
                     if not stop.is_set():
                         raise RuntimeError('Critical background task stopped')
         finally:
+            LOG.info('Bot stopping; closing background tasks and connections')
             stop.set()
             for task in [*tasks, stopped]:
                 task.cancel()
@@ -74,13 +104,13 @@ async def run():
             await client.aclose()
             await bot.session.close()
             store.close()
+            LOG.info('Bot stopped')
 
 
 if __name__ == '__main__':
-    # Third-party exception strings can contain Telegram URLs with credentials.
-    logging.disable(logging.CRITICAL)
+    configure_logging()
     try:
         asyncio.run(run())
     except Exception as exc:
-        print(f'Fatal application error ({type(exc).__name__}); check configuration and /status.', flush=True)
+        LOG.critical('Fatal application error (%s); check configuration and /status', type(exc).__name__)
         raise SystemExit(1) from None

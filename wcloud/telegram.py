@@ -38,11 +38,22 @@ class _OwnerOnly(BaseMiddleware):
         message = getattr(event, "message", event)
         if (not event.from_user or event.from_user.id != self.owner_id
                 or not isinstance(message, Message) or message.chat.type != "private"
-                or message.chat.id != self.owner_id):
+                 or message.chat.id != self.owner_id):
+            LOG.warning('Telegram update rejected: owner/private-chat check failed')
             if hasattr(event, "data"):
                 await event.answer("Доступ запрещён", show_alert=True)
             return None
-        return await handler(event, data)
+        if isinstance(event, Message):
+            command = (event.text or '').split(maxsplit=1)[0].split('@')[0] if event.text else ''
+            command = command if command in ('/start', '/watch', '/help', '/status', '/subscriptions', '/unwatch') else 'other'
+            LOG.info('Owner command received: %s', command)
+        else:
+            LOG.info('Owner button received')
+        try:
+            return await handler(event, data)
+        except Exception as error:
+            LOG.error('Telegram handler failed (%s)', type(error).__name__)
+            raise
 
 
 def create_dispatcher(store, owner_id, interval) -> Dispatcher:
@@ -62,6 +73,7 @@ def create_dispatcher(store, owner_id, interval) -> Dispatcher:
     @router.message(Command("start"))
     async def start(message):
         store.bind_chat(message.chat.id)
+        LOG.info('Owner private chat bound')
         await message.answer("Личный чат привязан. /watch — подписаться; /status — диагностика; /help — справка.")
 
     @router.message(Command("watch"))
@@ -142,6 +154,7 @@ def create_dispatcher(store, owner_id, interval) -> Dispatcher:
                 await query.answer("Неверная кнопка")
                 return
             store.unsubscribe(ident)
+            LOG.info('Unsubscribe processed: subscription_id=%s', ident)
             await query.answer("Подписка удалена")
             return
         if data.startswith("resume:"):
@@ -149,6 +162,7 @@ def create_dispatcher(store, owner_id, interval) -> Dispatcher:
             if product in PRODUCTS:
                 if store.source(product).get("blocked"):
                     store.resume(product, time.time())
+                    LOG.info('Source manually resumed: product=%s', product)
                     await query.answer("Опрос возобновлён")
                 else:
                     await query.answer("Опрос уже активен")
@@ -161,6 +175,7 @@ def create_dispatcher(store, owner_id, interval) -> Dispatcher:
                 await query.answer("Неверный продукт")
                 return
             catalog = [dict(row) for row in store.catalog(product)]
+            LOG.info('Product selected: product=%s catalog_positions=%s', product, len(catalog))
             if not catalog:
                 await query.answer("Каталог пока недоступен. Проверьте /status", show_alert=True)
                 return
@@ -173,6 +188,7 @@ def create_dispatcher(store, owner_id, interval) -> Dispatcher:
             return
         parts = data.split(":")
         if len(parts) != 4 or parts[0] != "pick" or parts[1] != selection.get("token"):
+            LOG.info('Stale or invalid selection button rejected')
             await query.answer("Кнопка устарела. Начните /watch", show_alert=True)
             return
         action, value = parts[2:]
@@ -186,7 +202,8 @@ def create_dispatcher(store, owner_id, interval) -> Dispatcher:
                 await query.answer("Каталог изменился. Повторите /watch", show_alert=True)
                 return
             keys = [_key(row) for row in selection["snapshot"]]
-            store.subscribe(keys, time.time(), interval * 3)
+            added = store.subscribe(keys, time.time(), interval * 3)
+            LOG.info('Subscriptions confirmed: product=%s selected=%s added=%s', selection['product'], len(keys), added)
             selection.clear()
             await query.answer("Подписки сохранены")
             await query.message.answer(f"Выбрано позиций: {len(keys)}. Новые автоматически не добавляются.")
@@ -198,6 +215,7 @@ def create_dispatcher(store, owner_id, interval) -> Dispatcher:
         chosen = selection["chosen_tariffs" if stage == "tariffs" else "chosen_countries"]
         if action == "all":
             chosen.update(options)
+            LOG.info('Selected all current options: stage=%s count=%s', stage, len(chosen))
         elif action == ("t" if stage == "tariffs" else "c"):
             try:
                 index = int(value)
@@ -208,7 +226,9 @@ def create_dispatcher(store, owner_id, interval) -> Dispatcher:
                 await query.answer("Неверная кнопка")
                 return
             chosen.symmetric_difference_update({item})
+            LOG.info('Selection toggled: stage=%s option_index=%s selected_count=%s', stage, index, len(chosen))
         elif action == "next":
+            LOG.info('Selection next step: stage=%s selected_count=%s', stage, len(chosen))
             if not chosen:
                 await query.answer("Выберите хотя бы одну позицию")
                 return
@@ -254,6 +274,7 @@ async def deliver(bot, store, interval, stop: asyncio.Event):
                 LOG.warning("Telegram delivery failed; retry persisted (details suppressed)")
             else:
                 store.sent(event["id"])
+                LOG.info('Telegram notification delivered: event_id=%s', event['id'])
             continue
         try:
             await asyncio.wait_for(stop.wait(), timeout=0.5)
